@@ -11,7 +11,12 @@ from rest_framework.status import (
 )
 from rest_framework.views import APIView
 
-from .serializers import DocumentTaskCreatedSerializer, TaskUploadSerializer
+from .models import DocumentTask
+from .serializers import (
+    DocumentTaskCreatedSerializer,
+    DocumentTaskDetailSerializer,
+    TaskUploadSerializer,
+)
 from .services import TaskCreationError, create_document_task
 
 
@@ -84,3 +89,15 @@ class TaskCreateView(APIView):
 
         response_serializer = DocumentTaskCreatedSerializer(task)
         return Response(response_serializer.data, status=HTTP_202_ACCEPTED)
+
+
+class TaskDetailView(APIView):
+    def get(self, request, task_id: str):
+        task = DocumentTask.objects.filter(task_id=task_id).first()
+        if task is None:
+            return error_response(
+                "TASK_NOT_FOUND",
+                "The requested task does not exist.",
+                404,
+            )
+        return Response(DocumentTaskDetailSerializer(task).data)

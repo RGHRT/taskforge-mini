@@ -1,12 +1,18 @@
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
+import pymupdf
+from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import TestCase, override_settings
 from rest_framework import status
 from rest_framework.test import APITestCase
 
+from config import celery_app
 from .models import DocumentTask, TaskLog, TaskResult
+from .parsers import DocumentParseError
+from .tasks import process_document_task
 
 
 class HealthCheckTests(APITestCase):
@@ -88,6 +94,9 @@ class TaskUploadTests(APITestCase):
         self.media_override = override_settings(MEDIA_ROOT=self.temporary_media.name)
         self.media_override.enable()
         self.addCleanup(self.media_override.disable)
+        self.delay_patcher = patch("tasks.tasks.process_document_task.delay")
+        self.mock_delay = self.delay_patcher.start()
+        self.addCleanup(self.delay_patcher.stop)
 
     def upload(self, uploaded_file=None, **data):
         payload = dict(data)
@@ -109,7 +118,8 @@ class TaskUploadTests(APITestCase):
             content_type="text/plain",
         )
 
-        response = self.upload(uploaded_file)
+        with self.captureOnCommitCallbacks(execute=True) as callbacks:
+            response = self.upload(uploaded_file)
 
         self.assertEqual(response.status_code, status.HTTP_202_ACCEPTED)
         self.assertEqual(response.data["original_filename"], "notes.txt")
@@ -122,8 +132,11 @@ class TaskUploadTests(APITestCase):
 
         task = DocumentTask.objects.get(task_id=response.data["task_id"])
         self.assertEqual(len(task.file_hash), 64)
-        self.assertEqual(task.status, DocumentTask.Status.PENDING)
+        self.assertEqual(task.status, DocumentTask.Status.QUEUED)
         self.assertEqual(len(task.parameter_hash), 64)
+        self.assertEqual(len(callbacks), 1)
+        self.mock_delay.assert_called_once_with(task.pk)
+        self.assertTrue(task.logs.filter(level=TaskLog.Level.INFO).exists())
 
     def test_pdf_upload_returns_accepted(self):
         uploaded_file = SimpleUploadedFile(
@@ -214,3 +227,136 @@ class TaskUploadTests(APITestCase):
         task = DocumentTask.objects.get(task_id=response.data["task_id"])
         self.assertEqual(task.original_filename, "notes.txt")
         self.assertEqual(task.file.name.rsplit("/", 1)[-1], "notes.txt")
+
+
+class CeleryConfigurationTests(TestCase):
+    def test_celery_configuration_loads_from_django(self):
+        self.assertEqual(celery_app.main, "config")
+        self.assertEqual(settings.CELERY_TASK_SERIALIZER, "json")
+        self.assertEqual(settings.CELERY_ACCEPT_CONTENT, ["json"])
+        self.assertTrue(settings.CELERY_TASK_IGNORE_RESULT)
+        self.assertEqual(settings.CELERY_TIMEZONE, settings.TIME_ZONE)
+
+
+@override_settings(TASK_DEMO_STEP_DELAY_SECONDS=0)
+class DocumentProcessingTests(APITestCase):
+    def setUp(self):
+        self.temporary_media = TemporaryDirectory()
+        self.addCleanup(self.temporary_media.cleanup)
+        self.media_override = override_settings(MEDIA_ROOT=self.temporary_media.name)
+        self.media_override.enable()
+        self.addCleanup(self.media_override.disable)
+
+    def create_task(self, filename, content, file_type, content_type):
+        return DocumentTask.objects.create(
+            original_filename=filename,
+            file=SimpleUploadedFile(filename, content, content_type=content_type),
+            file_type=file_type,
+            file_size=len(content),
+            file_hash="b" * 64,
+        )
+
+    def create_pdf(self):
+        document = pymupdf.open()
+        first_page = document.new_page()
+        first_page.insert_text((72, 72), "First PDF page")
+        second_page = document.new_page()
+        second_page.insert_text((72, 72), "Second PDF page")
+        content = document.tobytes()
+        document.close()
+        return content
+
+    def test_txt_task_creates_and_updates_result(self):
+        task = self.create_task(
+            "notes.txt",
+            "Hello TaskForge 任务".encode("utf-8"),
+            "txt",
+            "text/plain",
+        )
+        existing_result = TaskResult.objects.create(task=task, full_text="old")
+
+        process_document_task(task.pk)
+
+        task.refresh_from_db()
+        result = task.result
+        self.assertEqual(result.pk, existing_result.pk)
+        self.assertIn("Hello TaskForge", result.full_text)
+        self.assertEqual(result.page_count, 1)
+        self.assertGreater(result.character_count, 0)
+        self.assertGreater(result.word_count, 0)
+        self.assertEqual(task.status, DocumentTask.Status.SUCCESS)
+        self.assertEqual(task.progress, 100)
+
+    def test_pdf_task_uses_real_page_count_and_text(self):
+        content = self.create_pdf()
+        task = self.create_task(
+            "document.pdf",
+            content,
+            "pdf",
+            "application/pdf",
+        )
+
+        process_document_task(task.pk)
+
+        task.refresh_from_db()
+        self.assertEqual(task.status, DocumentTask.Status.SUCCESS)
+        self.assertEqual(task.result.page_count, 2)
+        self.assertIn("First PDF page", task.result.full_text)
+        self.assertIn("Second PDF page", task.result.full_text)
+
+    def test_repeating_successful_task_does_not_create_another_result(self):
+        task = self.create_task(
+            "notes.txt",
+            b"repeatable result",
+            "txt",
+            "text/plain",
+        )
+        process_document_task(task.pk)
+        result_pk = task.result.pk
+
+        process_document_task(task.pk)
+
+        self.assertEqual(TaskResult.objects.filter(task=task).count(), 1)
+        self.assertEqual(task.result.pk, result_pk)
+
+    def test_parse_failure_marks_task_failed_and_logs_error(self):
+        task = self.create_task(
+            "missing.txt",
+            b"this file will be deleted",
+            "txt",
+            "text/plain",
+        )
+        task.file.delete(save=False)
+
+        with self.assertRaises(DocumentParseError):
+            process_document_task(task.pk)
+
+        task.refresh_from_db()
+        self.assertEqual(task.status, DocumentTask.Status.FAILED)
+        self.assertTrue(task.error_message)
+        self.assertIsNotNone(task.finished_at)
+        self.assertTrue(task.logs.filter(level=TaskLog.Level.ERROR).exists())
+
+    def test_task_detail_returns_safe_status_data(self):
+        task = self.create_task(
+            "notes.txt",
+            b"detail response",
+            "txt",
+            "text/plain",
+        )
+        TaskResult.objects.create(task=task, full_text="must not leak")
+
+        response = self.client.get(f"/api/tasks/{task.task_id}/")
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data["task_id"], task.task_id)
+        self.assertTrue(response.data["has_result"])
+        self.assertNotIn("full_text", response.data)
+        self.assertNotIn("file", response.data)
+        self.assertNotIn("path", response.data)
+
+    def test_missing_task_detail_returns_consistent_404(self):
+        response = self.client.get("/api/tasks/TDOESNOTEXIST/")
+
+        self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+        self.assertEqual(response.data["error"]["code"], "TASK_NOT_FOUND")

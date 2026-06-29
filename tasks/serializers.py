@@ -27,3 +27,29 @@ class DocumentTaskCreatedSerializer(serializers.ModelSerializer):
             "created_at",
         )
         read_only_fields = fields
+
+
+class DocumentTaskDetailSerializer(serializers.ModelSerializer):
+    has_result = serializers.SerializerMethodField()
+
+    class Meta:
+        model = DocumentTask
+        fields = (
+            "task_id",
+            "original_filename",
+            "file_type",
+            "status",
+            "progress",
+            "current_step",
+            "retry_count",
+            "cache_hit",
+            "error_message",
+            "created_at",
+            "started_at",
+            "finished_at",
+            "has_result",
+        )
+        read_only_fields = fields
+
+    def get_has_result(self, obj: DocumentTask) -> bool:
+        return hasattr(obj, "result")

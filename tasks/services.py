@@ -1,10 +1,14 @@
 import hashlib
+import logging
 from pathlib import Path
 
 from django.core.files.uploadedfile import UploadedFile
 from django.db import transaction
 
-from .models import DocumentTask
+from .models import DocumentTask, TaskLog
+
+
+logger = logging.getLogger(__name__)
 
 
 MAX_FILE_SIZE = 10 * 1024 * 1024
@@ -91,6 +95,35 @@ def calculate_parameter_hash(processing_type: str) -> str:
     return hashlib.sha256(processing_type.encode("utf-8")).hexdigest()
 
 
+def enqueue_document_task(document_task_pk: int) -> None:
+    from .tasks import process_document_task
+
+    DocumentTask.objects.filter(pk=document_task_pk).update(
+        status=DocumentTask.Status.QUEUED,
+        current_step="等待Worker处理",
+    )
+    try:
+        process_document_task.delay(document_task_pk)
+    except Exception as exc:
+        DocumentTask.objects.filter(pk=document_task_pk).update(
+            status=DocumentTask.Status.PENDING,
+            current_step="任务投递失败，等待重新投递",
+        )
+        TaskLog.objects.create(
+            task_id=document_task_pk,
+            level=TaskLog.Level.ERROR,
+            message=f"任务投递失败：{exc}",
+        )
+        logger.exception("Failed to enqueue document task %s", document_task_pk)
+        return
+
+    TaskLog.objects.create(
+        task_id=document_task_pk,
+        level=TaskLog.Level.INFO,
+        message="任务已投递，等待Worker处理",
+    )
+
+
 @transaction.atomic
 def create_document_task(
     *,
@@ -109,7 +142,7 @@ def create_document_task(
     parameter_hash = calculate_parameter_hash(processing_type)
     uploaded_file.name = original_filename
 
-    return DocumentTask.objects.create(
+    task = DocumentTask.objects.create(
         original_filename=original_filename,
         file=uploaded_file,
         file_type=file_type,
@@ -119,3 +152,10 @@ def create_document_task(
         parameter_hash=parameter_hash,
         force_fail_once=force_fail_once,
     )
+    TaskLog.objects.create(
+        task=task,
+        level=TaskLog.Level.INFO,
+        message="任务已创建，等待投递",
+    )
+    transaction.on_commit(lambda: enqueue_document_task(task.pk))
+    return task
