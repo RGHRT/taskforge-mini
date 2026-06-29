@@ -866,3 +866,27 @@ class TaskConsoleApiTests(APITestCase):
         self.assertEqual(len(response.data["logs"]), 100)
         self.assertEqual(response.data["logs"][0]["message"], "log-5")
         self.assertEqual(response.data["logs"][-1]["message"], "log-104")
+
+
+class DashboardPageTests(TestCase):
+    def test_dashboard_uses_expected_template_and_content(self):
+        response = self.client.get("/")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTemplateUsed(response, "tasks/dashboard.html")
+        self.assertContains(response, "TaskForge Mini")
+        self.assertContains(response, "异步文档处理与任务治理控制台")
+        self.assertContains(response, 'id="upload-form"')
+        self.assertContains(response, 'id="force-fail-once"')
+
+    def test_dashboard_references_project_static_assets(self):
+        response = self.client.get("/")
+
+        self.assertContains(response, "tasks/css/dashboard.css")
+        self.assertContains(response, "tasks/js/dashboard.js")
+
+    def test_dashboard_does_not_expose_server_path(self):
+        response = self.client.get("/")
+
+        self.assertNotContains(response, "D:\\taskforge-mini")
+        self.assertNotContains(response, "MEDIA_ROOT")

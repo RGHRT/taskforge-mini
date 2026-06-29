@@ -10,3 +10,6 @@ staticfiles/
 /retry-demo.txt
 /duplicate-demo.txt
 /sample.txt
+
+/normal-demo.txt
+/retry-ui-demo.txt

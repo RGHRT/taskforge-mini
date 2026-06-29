@@ -1,5 +1,6 @@
 import logging
 
+from django.shortcuts import render
 from rest_framework.decorators import api_view
 from rest_framework.exceptions import ParseError, UnsupportedMediaType
 from rest_framework.parsers import FormParser, MultiPartParser
@@ -36,6 +37,10 @@ from .services import TaskCreationError, create_document_task
 
 
 logger = logging.getLogger(__name__)
+
+
+def dashboard(request):
+    return render(request, "tasks/dashboard.html")
 
 
 @api_view(["GET"])

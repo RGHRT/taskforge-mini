@@ -67,6 +67,7 @@ class DocumentTaskDetailSerializer(serializers.ModelSerializer):
             "task_id",
             "original_filename",
             "file_type",
+            "file_size",
             "status",
             "progress",
             "current_step",

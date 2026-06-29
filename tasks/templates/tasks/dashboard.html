@@ -1,0 +1,187 @@
+{% load static %}
+<!doctype html>
+<html lang="zh-CN">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>TaskForge Mini</title>
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet">
+    <link href="{% static 'tasks/css/dashboard.css' %}" rel="stylesheet">
+</head>
+<body>
+    <nav class="navbar navbar-expand-lg console-navbar sticky-top">
+        <div class="container-xl py-2">
+            <div class="d-flex align-items-center gap-3 flex-wrap">
+                <a class="navbar-brand mb-0" href="/">TaskForge Mini</a>
+                <span class="badge demo-badge">Backend Engineering Demo</span>
+            </div>
+            <div class="d-flex align-items-center gap-3 ms-auto">
+                <div class="service-state" aria-live="polite">
+                    <span id="service-dot" class="service-dot is-checking"></span>
+                    <span id="service-label">正在检查服务</span>
+                </div>
+                <button id="refresh-button" class="btn btn-sm btn-outline-primary" type="button">刷新数据</button>
+            </div>
+        </div>
+    </nav>
+
+    <main class="container-xl py-4 py-lg-5">
+        <section class="hero-panel mb-4" aria-labelledby="page-heading">
+            <div>
+                <p class="eyebrow mb-2">ASYNCHRONOUS TASK CONSOLE</p>
+                <h1 id="page-heading" class="display-6 fw-semibold mb-2">异步文档处理与任务治理控制台</h1>
+                <p class="hero-copy mb-0">用户上传文档后，Web服务立即创建任务，Celery Worker在后台异步处理，SQLite保存权威任务状态，Redis负责消息传递。</p>
+            </div>
+            <div class="last-updated">
+                <span>最后更新时间</span>
+                <strong id="last-updated-time">--:--:--</strong>
+            </div>
+        </section>
+
+        <div id="network-message" class="alert alert-warning d-none" role="status"></div>
+
+        <section class="row g-3 mb-4" aria-label="任务统计">
+            <div class="col-6 col-lg-3">
+                <article class="metric-card metric-total">
+                    <span class="metric-label">总任务</span>
+                    <strong id="metric-total" class="metric-value">0</strong>
+                    <span class="metric-note">全部任务记录</span>
+                </article>
+            </div>
+            <div class="col-6 col-lg-3">
+                <article class="metric-card metric-processing">
+                    <span class="metric-label">处理中</span>
+                    <strong id="metric-processing" class="metric-value">0</strong>
+                    <span class="metric-note">等待、运行与重试</span>
+                </article>
+            </div>
+            <div class="col-6 col-lg-3">
+                <article class="metric-card metric-success">
+                    <span class="metric-label">成功</span>
+                    <strong id="metric-success" class="metric-value">0</strong>
+                    <span class="metric-note">已生成解析结果</span>
+                </article>
+            </div>
+            <div class="col-6 col-lg-3">
+                <article class="metric-card metric-failed">
+                    <span class="metric-label">失败</span>
+                    <strong id="metric-failed" class="metric-value">0</strong>
+                    <span class="metric-note">需要关注的任务</span>
+                </article>
+            </div>
+        </section>
+
+        <section class="console-card mb-4" aria-labelledby="upload-heading">
+            <div class="card-heading">
+                <div>
+                    <p class="section-kicker mb-1">CREATE TASK</p>
+                    <h2 id="upload-heading" class="h5 mb-0">提交文档处理任务</h2>
+                </div>
+                <span class="format-hint">PDF、TXT · 最大 10MB</span>
+            </div>
+            <form id="upload-form" class="upload-form" enctype="multipart/form-data">
+                {% csrf_token %}
+                <input type="hidden" name="processing_type" value="basic_extract">
+                <div class="row g-3 align-items-end">
+                    <div class="col-lg-7">
+                        <label for="document-file" class="form-label">选择文档</label>
+                        <input id="document-file" name="file" class="form-control" type="file" accept=".pdf,.txt,application/pdf,text/plain" required>
+                    </div>
+                    <div class="col-sm-6 col-lg-3">
+                        <div class="form-check form-switch fault-switch">
+                            <input id="force-fail-once" name="force_fail_once" class="form-check-input" type="checkbox" role="switch">
+                            <label class="form-check-label" for="force-fail-once">故障演练</label>
+                            <small>首次执行模拟临时超时</small>
+                        </div>
+                    </div>
+                    <div class="col-sm-6 col-lg-2 d-grid">
+                        <button id="upload-button" class="btn btn-primary" type="submit">
+                            <span class="button-label">提交任务</span>
+                            <span class="spinner-border spinner-border-sm d-none" aria-hidden="true"></span>
+                        </button>
+                    </div>
+                </div>
+            </form>
+            <div id="upload-message" class="alert d-none mt-3 mb-0" role="status"></div>
+        </section>
+
+        <section class="console-card" aria-labelledby="tasks-heading">
+            <div class="card-heading task-heading">
+                <div>
+                    <p class="section-kicker mb-1">TASK ACTIVITY</p>
+                    <h2 id="tasks-heading" class="h5 mb-0">最近任务</h2>
+                </div>
+                <div class="filter-control">
+                    <label for="status-filter">状态筛选</label>
+                    <select id="status-filter" class="form-select form-select-sm">
+                        <option value="">全部</option>
+                        <option value="PENDING">PENDING</option>
+                        <option value="QUEUED">QUEUED</option>
+                        <option value="RUNNING">RUNNING</option>
+                        <option value="RETRYING">RETRYING</option>
+                        <option value="SUCCESS">SUCCESS</option>
+                        <option value="FAILED">FAILED</option>
+                    </select>
+                </div>
+            </div>
+            <div class="table-responsive">
+                <table class="table task-table align-middle mb-0">
+                    <thead>
+                        <tr>
+                            <th>文件名</th>
+                            <th>任务编号</th>
+                            <th>状态</th>
+                            <th class="progress-column">进度</th>
+                            <th>重试次数</th>
+                            <th>创建时间</th>
+                            <th class="text-end">操作</th>
+                        </tr>
+                    </thead>
+                    <tbody id="task-table-body">
+                        <tr><td colspan="7" class="empty-state">正在加载任务…</td></tr>
+                    </tbody>
+                </table>
+            </div>
+        </section>
+    </main>
+
+    <div class="modal fade" id="detail-modal" tabindex="-1" aria-labelledby="detail-modal-title" aria-hidden="true">
+        <div class="modal-dialog modal-lg modal-dialog-scrollable">
+            <div class="modal-content">
+                <div class="modal-header">
+                    <h2 id="detail-modal-title" class="modal-title fs-5">任务详情</h2>
+                    <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="关闭"></button>
+                </div>
+                <div id="detail-modal-body" class="modal-body"></div>
+            </div>
+        </div>
+    </div>
+
+    <div class="modal fade" id="result-modal" tabindex="-1" aria-labelledby="result-modal-title" aria-hidden="true">
+        <div class="modal-dialog modal-lg modal-dialog-scrollable">
+            <div class="modal-content">
+                <div class="modal-header">
+                    <h2 id="result-modal-title" class="modal-title fs-5">解析结果</h2>
+                    <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="关闭"></button>
+                </div>
+                <div id="result-modal-body" class="modal-body"></div>
+            </div>
+        </div>
+    </div>
+
+    <div class="modal fade" id="logs-modal" tabindex="-1" aria-labelledby="logs-modal-title" aria-hidden="true">
+        <div class="modal-dialog modal-lg modal-dialog-scrollable">
+            <div class="modal-content">
+                <div class="modal-header">
+                    <h2 id="logs-modal-title" class="modal-title fs-5">任务日志</h2>
+                    <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="关闭"></button>
+                </div>
+                <div id="logs-modal-body" class="modal-body"></div>
+            </div>
+        </div>
+    </div>
+
+    <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
+    <script src="{% static 'tasks/js/dashboard.js' %}" defer></script>
+</body>
+</html>
