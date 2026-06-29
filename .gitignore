@@ -15,3 +15,7 @@ staticfiles/
 /retry-ui-demo.txt
 
 /docker-demo.txt
+
+/demo-normal.txt
+/demo-retry.txt
+/demo-result.txt
