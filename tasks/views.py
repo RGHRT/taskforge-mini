@@ -8,6 +8,7 @@ from rest_framework.status import (
     HTTP_200_OK,
     HTTP_202_ACCEPTED,
     HTTP_400_BAD_REQUEST,
+    HTTP_409_CONFLICT,
     HTTP_500_INTERNAL_SERVER_ERROR,
 )
 from rest_framework.views import APIView
@@ -15,8 +16,21 @@ from rest_framework.views import APIView
 from .models import DocumentTask
 from .serializers import (
     DocumentTaskDetailSerializer,
+    ResultQuerySerializer,
+    TaskListQuerySerializer,
+    TaskListResponseSerializer,
+    TaskLogQuerySerializer,
+    TaskLogResponseSerializer,
     TaskCreationOutcomeSerializer,
+    TaskResultSerializer,
     TaskUploadSerializer,
+)
+from .selectors import (
+    get_recent_task_logs,
+    get_recent_tasks,
+    get_task_and_result,
+    get_task_by_task_id,
+    get_task_summary,
 )
 from .services import TaskCreationError, create_document_task
 
@@ -47,6 +61,24 @@ class TaskCreateView(APIView):
                 HTTP_400_BAD_REQUEST,
             )
         return super().handle_exception(exc)
+
+    def get(self, request):
+        query_serializer = TaskListQuerySerializer(data=request.query_params)
+        if not query_serializer.is_valid():
+            return error_response(
+                "INVALID_QUERY_PARAMETER",
+                str(query_serializer.errors["status"][0]),
+                HTTP_400_BAD_REQUEST,
+            )
+
+        status_value = query_serializer.validated_data.get("status")
+        response_serializer = TaskListResponseSerializer(
+            {
+                "summary": get_task_summary(),
+                "tasks": get_recent_tasks(status_value),
+            }
+        )
+        return Response(response_serializer.data)
 
     def post(self, request):
         serializer = TaskUploadSerializer(data=request.data)
@@ -105,3 +137,71 @@ class TaskDetailView(APIView):
                 404,
             )
         return Response(DocumentTaskDetailSerializer(task).data)
+
+
+class TaskResultView(APIView):
+    def get(self, request, task_id: str):
+        query_serializer = ResultQuerySerializer(data=request.query_params)
+        if not query_serializer.is_valid():
+            return error_response(
+                "INVALID_QUERY_PARAMETER",
+                str(query_serializer.errors["include_full_text"][0]),
+                HTTP_400_BAD_REQUEST,
+            )
+
+        task, result = get_task_and_result(task_id)
+        if task is None:
+            return error_response(
+                "TASK_NOT_FOUND",
+                "The requested task does not exist.",
+                404,
+            )
+        if task.status != DocumentTask.Status.SUCCESS:
+            return error_response(
+                "RESULT_NOT_READY",
+                "The task has not completed successfully.",
+                HTTP_409_CONFLICT,
+            )
+        if result is None:
+            return error_response(
+                "RESULT_NOT_FOUND",
+                "The successful task has no stored result.",
+                404,
+            )
+
+        response_serializer = TaskResultSerializer(
+            result,
+            context={
+                "include_full_text": query_serializer.validated_data[
+                    "include_full_text"
+                ]
+            },
+        )
+        return Response(response_serializer.data)
+
+
+class TaskLogView(APIView):
+    def get(self, request, task_id: str):
+        query_serializer = TaskLogQuerySerializer(data=request.query_params)
+        if not query_serializer.is_valid():
+            return error_response(
+                "INVALID_QUERY_PARAMETER",
+                str(query_serializer.errors["level"][0]),
+                HTTP_400_BAD_REQUEST,
+            )
+
+        task = get_task_by_task_id(task_id)
+        if task is None:
+            return error_response(
+                "TASK_NOT_FOUND",
+                "The requested task does not exist.",
+                404,
+            )
+        logs = get_recent_task_logs(
+            task,
+            query_serializer.validated_data.get("level"),
+        )
+        response_serializer = TaskLogResponseSerializer(
+            {"task_id": task.task_id, "logs": logs}
+        )
+        return Response(response_serializer.data)

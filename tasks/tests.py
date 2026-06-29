@@ -622,3 +622,247 @@ class DocumentProcessingTests(APITestCase):
 
         self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
         self.assertEqual(response.data["error"]["code"], "TASK_NOT_FOUND")
+
+
+class TaskConsoleApiTests(APITestCase):
+    def create_task(
+        self,
+        *,
+        status_value=DocumentTask.Status.PENDING,
+        created_at=None,
+        with_result=False,
+        filename="demo.txt",
+    ):
+        task = DocumentTask.objects.create(
+            original_filename=filename,
+            file="documents/demo.txt",
+            file_type="txt",
+            file_size=1234,
+            file_hash="c" * 64,
+            status=status_value,
+            progress=100 if status_value == DocumentTask.Status.SUCCESS else 0,
+            current_step=(
+                "处理完成"
+                if status_value == DocumentTask.Status.SUCCESS
+                else "等待处理"
+            ),
+            finished_at=(
+                timezone.now()
+                if status_value == DocumentTask.Status.SUCCESS
+                else None
+            ),
+        )
+        if created_at is not None:
+            DocumentTask.objects.filter(pk=task.pk).update(created_at=created_at)
+            task.refresh_from_db()
+        if with_result:
+            TaskResult.objects.create(
+                task=task,
+                page_count=1,
+                character_count=100,
+                word_count=20,
+                keywords=[{"word": "task", "count": 3}],
+                text_preview="TaskForge preview",
+                full_text="TaskForge complete extracted text",
+            )
+        return task
+
+    def test_task_list_is_newest_first_and_safe(self):
+        older = self.create_task(
+            created_at=timezone.now() - timedelta(days=1),
+            with_result=True,
+            status_value=DocumentTask.Status.SUCCESS,
+            filename="older.txt",
+        )
+        newer = self.create_task(filename="newer.txt")
+
+        response = self.client.get("/api/tasks/")
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data["tasks"][0]["task_id"], newer.task_id)
+        self.assertEqual(response.data["tasks"][1]["task_id"], older.task_id)
+        self.assertTrue(response.data["tasks"][1]["has_result"])
+        for item in response.data["tasks"]:
+            self.assertNotIn("full_text", item)
+            self.assertNotIn("file", item)
+            self.assertNotIn("path", item)
+
+    def test_task_list_is_limited_to_50(self):
+        for index in range(55):
+            self.create_task(filename=f"task-{index}.txt")
+
+        response = self.client.get("/api/tasks/")
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(response.data["tasks"]), 50)
+        self.assertEqual(response.data["summary"]["total"], 55)
+
+    def test_summary_counts_every_status(self):
+        for task_status in DocumentTask.Status.values:
+            self.create_task(status_value=task_status)
+        self.create_task(status_value=DocumentTask.Status.SUCCESS)
+
+        response = self.client.get("/api/tasks/")
+
+        self.assertEqual(response.data["summary"]["total"], 7)
+        self.assertEqual(response.data["summary"]["pending"], 1)
+        self.assertEqual(response.data["summary"]["queued"], 1)
+        self.assertEqual(response.data["summary"]["running"], 1)
+        self.assertEqual(response.data["summary"]["retrying"], 1)
+        self.assertEqual(response.data["summary"]["success"], 2)
+        self.assertEqual(response.data["summary"]["failed"], 1)
+
+    def test_status_filter_does_not_change_global_summary(self):
+        self.create_task(status_value=DocumentTask.Status.SUCCESS)
+        self.create_task(status_value=DocumentTask.Status.FAILED)
+
+        response = self.client.get("/api/tasks/?status=SUCCESS")
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(response.data["tasks"]), 1)
+        self.assertEqual(response.data["tasks"][0]["status"], "SUCCESS")
+        self.assertEqual(response.data["summary"]["total"], 2)
+        self.assertEqual(response.data["summary"]["failed"], 1)
+
+    def test_invalid_status_filter_returns_400(self):
+        response = self.client.get("/api/tasks/?status=UNKNOWN")
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(
+            response.data["error"]["code"],
+            "INVALID_QUERY_PARAMETER",
+        )
+
+    def test_result_defaults_to_preview_without_full_text(self):
+        task = self.create_task(
+            status_value=DocumentTask.Status.SUCCESS,
+            with_result=True,
+        )
+
+        response = self.client.get(f"/api/tasks/{task.task_id}/result/")
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data["page_count"], 1)
+        self.assertEqual(response.data["character_count"], 100)
+        self.assertEqual(response.data["keywords"][0]["word"], "task")
+        self.assertEqual(response.data["text_preview"], "TaskForge preview")
+        self.assertNotIn("full_text", response.data)
+
+    def test_result_can_include_full_text_explicitly(self):
+        task = self.create_task(
+            status_value=DocumentTask.Status.SUCCESS,
+            with_result=True,
+        )
+
+        response = self.client.get(
+            f"/api/tasks/{task.task_id}/result/?include_full_text=true"
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            response.data["full_text"],
+            "TaskForge complete extracted text",
+        )
+
+    def test_invalid_include_full_text_returns_400(self):
+        task = self.create_task(
+            status_value=DocumentTask.Status.SUCCESS,
+            with_result=True,
+        )
+
+        response = self.client.get(
+            f"/api/tasks/{task.task_id}/result/?include_full_text=maybe"
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(
+            response.data["error"]["code"],
+            "INVALID_QUERY_PARAMETER",
+        )
+
+    def test_result_for_incomplete_task_returns_409(self):
+        task = self.create_task(status_value=DocumentTask.Status.RUNNING)
+
+        response = self.client.get(f"/api/tasks/{task.task_id}/result/")
+
+        self.assertEqual(response.status_code, status.HTTP_409_CONFLICT)
+        self.assertEqual(response.data["error"]["code"], "RESULT_NOT_READY")
+
+    def test_result_for_missing_task_returns_404(self):
+        response = self.client.get("/api/tasks/TMISSING/result/")
+
+        self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+        self.assertEqual(response.data["error"]["code"], "TASK_NOT_FOUND")
+
+    def test_success_without_result_returns_explicit_404(self):
+        task = self.create_task(status_value=DocumentTask.Status.SUCCESS)
+
+        response = self.client.get(f"/api/tasks/{task.task_id}/result/")
+
+        self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+        self.assertEqual(response.data["error"]["code"], "RESULT_NOT_FOUND")
+
+    def test_logs_are_chronological_and_can_filter_level(self):
+        task = self.create_task()
+        first = TaskLog.objects.create(task=task, message="first")
+        warning = TaskLog.objects.create(
+            task=task,
+            level=TaskLog.Level.WARNING,
+            message="warning",
+        )
+        last = TaskLog.objects.create(task=task, message="last")
+        TaskLog.objects.filter(pk=first.pk).update(
+            created_at=timezone.now() - timedelta(minutes=2)
+        )
+        TaskLog.objects.filter(pk=warning.pk).update(
+            created_at=timezone.now() - timedelta(minutes=1)
+        )
+
+        response = self.client.get(f"/api/tasks/{task.task_id}/logs/")
+        filtered = self.client.get(
+            f"/api/tasks/{task.task_id}/logs/?level=WARNING"
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            [entry["message"] for entry in response.data["logs"]],
+            ["first", "warning", "last"],
+        )
+        self.assertEqual(filtered.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(filtered.data["logs"]), 1)
+        self.assertEqual(filtered.data["logs"][0]["level"], "WARNING")
+        self.assertEqual(
+            set(filtered.data["logs"][0]),
+            {"level", "message", "created_at"},
+        )
+
+    def test_invalid_log_level_returns_400(self):
+        task = self.create_task()
+
+        response = self.client.get(
+            f"/api/tasks/{task.task_id}/logs/?level=DEBUG"
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(
+            response.data["error"]["code"],
+            "INVALID_QUERY_PARAMETER",
+        )
+
+    def test_logs_for_missing_task_return_404(self):
+        response = self.client.get("/api/tasks/TMISSING/logs/")
+
+        self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+        self.assertEqual(response.data["error"]["code"], "TASK_NOT_FOUND")
+
+    def test_logs_are_limited_to_latest_100(self):
+        task = self.create_task()
+        for index in range(105):
+            TaskLog.objects.create(task=task, message=f"log-{index}")
+
+        response = self.client.get(f"/api/tasks/{task.task_id}/logs/")
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(response.data["logs"]), 100)
+        self.assertEqual(response.data["logs"][0]["message"], "log-5")
+        self.assertEqual(response.data["logs"][-1]["message"], "log-104")
