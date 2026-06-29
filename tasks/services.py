@@ -1,5 +1,6 @@
 import hashlib
 import logging
+from dataclasses import dataclass
 from pathlib import Path
 
 from django.core.files.uploadedfile import UploadedFile
@@ -9,6 +10,9 @@ from .models import DocumentTask, TaskLog
 
 
 logger = logging.getLogger(__name__)
+
+
+REUSE_MESSAGE = "检测到相同文件和处理参数，已复用历史结果"
 
 
 MAX_FILE_SIZE = 10 * 1024 * 1024
@@ -25,6 +29,12 @@ class TaskCreationError(Exception):
         super().__init__(message)
         self.code = code
         self.message = message
+
+
+@dataclass(frozen=True)
+class TaskCreationOutcome:
+    task: DocumentTask
+    reused: bool
 
 
 def _readable_basename(filename: str) -> str:
@@ -95,6 +105,26 @@ def calculate_parameter_hash(processing_type: str) -> str:
     return hashlib.sha256(processing_type.encode("utf-8")).hexdigest()
 
 
+def find_reusable_task(
+    *,
+    file_hash: str,
+    processing_type: str,
+    parameter_hash: str,
+) -> DocumentTask | None:
+    return (
+        DocumentTask.objects.select_for_update()
+        .filter(
+            file_hash=file_hash,
+            processing_type=processing_type,
+            parameter_hash=parameter_hash,
+            status=DocumentTask.Status.SUCCESS,
+            result__isnull=False,
+        )
+        .order_by("-finished_at", "-created_at", "-pk")
+        .first()
+    )
+
+
 def enqueue_document_task(document_task_pk: int) -> None:
     from .tasks import process_document_task
 
@@ -130,7 +160,7 @@ def create_document_task(
     uploaded_file: UploadedFile,
     processing_type: str = "basic_extract",
     force_fail_once: bool = False,
-) -> DocumentTask:
+) -> TaskCreationOutcome:
     if processing_type != "basic_extract":
         raise TaskCreationError(
             "INVALID_PROCESSING_TYPE",
@@ -140,6 +170,22 @@ def create_document_task(
     original_filename, file_type = validate_uploaded_file(uploaded_file)
     file_hash = calculate_sha256(uploaded_file)
     parameter_hash = calculate_parameter_hash(processing_type)
+
+    reusable_task = find_reusable_task(
+        file_hash=file_hash,
+        processing_type=processing_type,
+        parameter_hash=parameter_hash,
+    )
+    if reusable_task is not None:
+        reusable_task.cache_hit = True
+        reusable_task.save(update_fields=["cache_hit"])
+        TaskLog.objects.create(
+            task=reusable_task,
+            level=TaskLog.Level.INFO,
+            message="相同文件和处理参数再次提交，命中历史结果",
+        )
+        return TaskCreationOutcome(task=reusable_task, reused=True)
+
     uploaded_file.name = original_filename
 
     task = DocumentTask.objects.create(
@@ -158,4 +204,4 @@ def create_document_task(
         message="任务已创建，等待投递",
     )
     transaction.on_commit(lambda: enqueue_document_task(task.pk))
-    return task
+    return TaskCreationOutcome(task=task, reused=False)

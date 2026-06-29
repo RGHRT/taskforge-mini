@@ -1,6 +1,7 @@
 from rest_framework import serializers
 
 from .models import DocumentTask
+from .services import REUSE_MESSAGE, TaskCreationOutcome
 
 
 class TaskUploadSerializer(serializers.Serializer):
@@ -13,20 +14,33 @@ class TaskUploadSerializer(serializers.Serializer):
     force_fail_once = serializers.BooleanField(default=False, required=False)
 
 
-class DocumentTaskCreatedSerializer(serializers.ModelSerializer):
-    class Meta:
-        model = DocumentTask
-        fields = (
-            "task_id",
-            "original_filename",
-            "file_type",
-            "file_size",
-            "status",
-            "progress",
-            "force_fail_once",
-            "created_at",
-        )
-        read_only_fields = fields
+class TaskCreationOutcomeSerializer(serializers.Serializer):
+    task_id = serializers.CharField(source="task.task_id", read_only=True)
+    original_filename = serializers.CharField(
+        source="task.original_filename",
+        read_only=True,
+    )
+    file_type = serializers.CharField(source="task.file_type", read_only=True)
+    file_size = serializers.IntegerField(source="task.file_size", read_only=True)
+    status = serializers.CharField(source="task.status", read_only=True)
+    progress = serializers.IntegerField(source="task.progress", read_only=True)
+    cache_hit = serializers.BooleanField(source="task.cache_hit", read_only=True)
+    force_fail_once = serializers.BooleanField(
+        source="task.force_fail_once",
+        read_only=True,
+    )
+    created_at = serializers.DateTimeField(source="task.created_at", read_only=True)
+    reused = serializers.BooleanField(read_only=True)
+    message = serializers.SerializerMethodField()
+
+    def get_message(self, obj: TaskCreationOutcome) -> str:
+        return REUSE_MESSAGE if obj.reused else ""
+
+    def to_representation(self, instance: TaskCreationOutcome) -> dict:
+        representation = super().to_representation(instance)
+        if not instance.reused:
+            representation.pop("message", None)
+        return representation
 
 
 class DocumentTaskDetailSerializer(serializers.ModelSerializer):

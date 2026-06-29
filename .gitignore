@@ -7,3 +7,6 @@ staticfiles/
 .env
 .vscode/
 .idea/
+/retry-demo.txt
+/duplicate-demo.txt
+/sample.txt

@@ -1,3 +1,6 @@
+import hashlib
+from datetime import timedelta
+from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
@@ -7,6 +10,7 @@ from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import TestCase, override_settings
+from django.utils import timezone
 from rest_framework import status
 from rest_framework.test import APITestCase
 
@@ -14,6 +18,7 @@ from config import celery_app
 from .exceptions import TemporaryProcessingError
 from .models import DocumentTask, TaskLog, TaskResult
 from .parsers import DocumentParseError
+from .services import calculate_parameter_hash
 from .tasks import process_document_task
 
 
@@ -129,6 +134,8 @@ class TaskUploadTests(APITestCase):
         self.assertEqual(response.data["file_size"], 14)
         self.assertEqual(response.data["status"], DocumentTask.Status.PENDING)
         self.assertEqual(response.data["progress"], 0)
+        self.assertFalse(response.data["cache_hit"])
+        self.assertFalse(response.data["reused"])
         self.assertFalse(response.data["force_fail_once"])
         self.assertTrue(response.data["created_at"])
 
@@ -229,6 +236,161 @@ class TaskUploadTests(APITestCase):
         task = DocumentTask.objects.get(task_id=response.data["task_id"])
         self.assertEqual(task.original_filename, "notes.txt")
         self.assertEqual(task.file.name.rsplit("/", 1)[-1], "notes.txt")
+
+    def create_historical_task(
+        self,
+        content,
+        *,
+        filename="historical.txt",
+        status_value=DocumentTask.Status.SUCCESS,
+        processing_type="basic_extract",
+        parameter_hash=None,
+        finished_at=None,
+        with_result=True,
+    ):
+        task = DocumentTask.objects.create(
+            original_filename=filename,
+            file=SimpleUploadedFile(filename, content, content_type="text/plain"),
+            file_type="txt",
+            file_size=len(content),
+            file_hash=hashlib.sha256(content).hexdigest(),
+            processing_type=processing_type,
+            parameter_hash=(
+                calculate_parameter_hash("basic_extract")
+                if parameter_hash is None
+                else parameter_hash
+            ),
+            status=status_value,
+            progress=100 if status_value == DocumentTask.Status.SUCCESS else 50,
+            finished_at=finished_at,
+        )
+        if with_result:
+            TaskResult.objects.create(task=task, full_text="historical result")
+        return task
+
+    def test_matching_successful_result_is_reused_without_file_or_celery(self):
+        content = b"identical document content"
+        historical_task = self.create_historical_task(content)
+        files_before = {
+            path for path in Path(self.temporary_media.name).rglob("*") if path.is_file()
+        }
+        task_count_before = DocumentTask.objects.count()
+        uploaded_file = SimpleUploadedFile(
+            "different-name.txt",
+            content,
+            content_type="text/plain",
+        )
+
+        with self.captureOnCommitCallbacks(execute=True) as callbacks:
+            response = self.upload(uploaded_file)
+
+        files_after = {
+            path for path in Path(self.temporary_media.name).rglob("*") if path.is_file()
+        }
+        historical_task.refresh_from_db()
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data["task_id"], historical_task.task_id)
+        self.assertEqual(response.data["status"], DocumentTask.Status.SUCCESS)
+        self.assertEqual(response.data["progress"], 100)
+        self.assertTrue(response.data["cache_hit"])
+        self.assertTrue(response.data["reused"])
+        self.assertTrue(response.data["message"])
+        self.assertTrue(historical_task.cache_hit)
+        self.assertEqual(historical_task.result.full_text, "historical result")
+        self.assertEqual(DocumentTask.objects.count(), task_count_before)
+        self.assertEqual(files_after, files_before)
+        self.assertEqual(len(callbacks), 0)
+        self.mock_delay.assert_not_called()
+        self.assertTrue(
+            historical_task.logs.filter(
+                level=TaskLog.Level.INFO,
+                message__contains="命中历史结果",
+            ).exists()
+        )
+
+    def test_failed_and_running_tasks_are_not_reused(self):
+        for task_status in (
+            DocumentTask.Status.FAILED,
+            DocumentTask.Status.RUNNING,
+        ):
+            with self.subTest(status=task_status):
+                content = f"content-{task_status}".encode("utf-8")
+                historical_task = self.create_historical_task(
+                    content,
+                    status_value=task_status,
+                )
+                response = self.upload(
+                    SimpleUploadedFile(
+                        "again.txt",
+                        content,
+                        content_type="text/plain",
+                    )
+                )
+
+                self.assertEqual(response.status_code, status.HTTP_202_ACCEPTED)
+                self.assertFalse(response.data["cache_hit"])
+                self.assertFalse(response.data["reused"])
+                self.assertNotEqual(response.data["task_id"], historical_task.task_id)
+
+    def test_different_processing_type_is_not_reused(self):
+        content = b"processing type matters"
+        historical_task = self.create_historical_task(
+            content,
+            processing_type="different_processing",
+        )
+
+        response = self.upload(
+            SimpleUploadedFile("again.txt", content, content_type="text/plain")
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_202_ACCEPTED)
+        self.assertNotEqual(response.data["task_id"], historical_task.task_id)
+
+    def test_different_parameter_hash_is_not_reused(self):
+        content = b"parameter hash matters"
+        historical_task = self.create_historical_task(
+            content,
+            parameter_hash="f" * 64,
+        )
+
+        response = self.upload(
+            SimpleUploadedFile("again.txt", content, content_type="text/plain")
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_202_ACCEPTED)
+        self.assertNotEqual(response.data["task_id"], historical_task.task_id)
+
+    def test_success_without_result_is_not_reused(self):
+        content = b"missing result"
+        historical_task = self.create_historical_task(content, with_result=False)
+
+        response = self.upload(
+            SimpleUploadedFile("again.txt", content, content_type="text/plain")
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_202_ACCEPTED)
+        self.assertNotEqual(response.data["task_id"], historical_task.task_id)
+
+    def test_most_recent_matching_success_is_reused(self):
+        content = b"multiple historical results"
+        older = self.create_historical_task(
+            content,
+            filename="older.txt",
+            finished_at=timezone.now() - timedelta(days=1),
+        )
+        newer = self.create_historical_task(
+            content,
+            filename="newer.txt",
+            finished_at=timezone.now(),
+        )
+
+        response = self.upload(
+            SimpleUploadedFile("latest-name.txt", content, content_type="text/plain")
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data["task_id"], newer.task_id)
+        self.assertNotEqual(response.data["task_id"], older.task_id)
 
 
 class CeleryConfigurationTests(TestCase):

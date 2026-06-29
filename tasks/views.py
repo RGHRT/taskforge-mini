@@ -5,6 +5,7 @@ from rest_framework.exceptions import ParseError, UnsupportedMediaType
 from rest_framework.parsers import FormParser, MultiPartParser
 from rest_framework.response import Response
 from rest_framework.status import (
+    HTTP_200_OK,
     HTTP_202_ACCEPTED,
     HTTP_400_BAD_REQUEST,
     HTTP_500_INTERNAL_SERVER_ERROR,
@@ -13,8 +14,8 @@ from rest_framework.views import APIView
 
 from .models import DocumentTask
 from .serializers import (
-    DocumentTaskCreatedSerializer,
     DocumentTaskDetailSerializer,
+    TaskCreationOutcomeSerializer,
     TaskUploadSerializer,
 )
 from .services import TaskCreationError, create_document_task
@@ -72,7 +73,7 @@ class TaskCreateView(APIView):
             )
 
         try:
-            task = create_document_task(
+            outcome = create_document_task(
                 uploaded_file=serializer.validated_data["file"],
                 processing_type=serializer.validated_data["processing_type"],
                 force_fail_once=serializer.validated_data["force_fail_once"],
@@ -87,8 +88,11 @@ class TaskCreateView(APIView):
                 HTTP_500_INTERNAL_SERVER_ERROR,
             )
 
-        response_serializer = DocumentTaskCreatedSerializer(task)
-        return Response(response_serializer.data, status=HTTP_202_ACCEPTED)
+        response_serializer = TaskCreationOutcomeSerializer(outcome)
+        return Response(
+            response_serializer.data,
+            status=HTTP_200_OK if outcome.reused else HTTP_202_ACCEPTED,
+        )
 
 
 class TaskDetailView(APIView):
