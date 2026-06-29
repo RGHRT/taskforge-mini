@@ -6,10 +6,11 @@ from typing import TypedDict
 
 import pymupdf
 
+from .exceptions import PermanentProcessingError
 from .models import DocumentTask
 
 
-class DocumentParseError(Exception):
+class DocumentParseError(PermanentProcessingError):
     """Raised when an uploaded document cannot be read or parsed."""
 
 

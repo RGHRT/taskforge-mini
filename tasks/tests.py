@@ -2,6 +2,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 import pymupdf
+from celery.exceptions import Retry
 from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.core.files.uploadedfile import SimpleUploadedFile
@@ -10,6 +11,7 @@ from rest_framework import status
 from rest_framework.test import APITestCase
 
 from config import celery_app
+from .exceptions import TemporaryProcessingError
 from .models import DocumentTask, TaskLog, TaskResult
 from .parsers import DocumentParseError
 from .tasks import process_document_task
@@ -238,7 +240,10 @@ class CeleryConfigurationTests(TestCase):
         self.assertEqual(settings.CELERY_TIMEZONE, settings.TIME_ZONE)
 
 
-@override_settings(TASK_DEMO_STEP_DELAY_SECONDS=0)
+@override_settings(
+    TASK_DEMO_STEP_DELAY_SECONDS=0,
+    TASK_RETRY_BASE_DELAY_SECONDS=3,
+)
 class DocumentProcessingTests(APITestCase):
     def setUp(self):
         self.temporary_media = TemporaryDirectory()
@@ -279,6 +284,7 @@ class DocumentProcessingTests(APITestCase):
 
         task.refresh_from_db()
         result = task.result
+        self.assertFalse(task.force_fail_once)
         self.assertEqual(result.pk, existing_result.pk)
         self.assertIn("Hello TaskForge", result.full_text)
         self.assertEqual(result.page_count, 1)
@@ -328,14 +334,106 @@ class DocumentProcessingTests(APITestCase):
         )
         task.file.delete(save=False)
 
-        with self.assertRaises(DocumentParseError):
-            process_document_task(task.pk)
+        with patch.object(process_document_task, "retry") as retry_mock:
+            with self.assertRaises(DocumentParseError):
+                process_document_task(task.pk)
 
         task.refresh_from_db()
         self.assertEqual(task.status, DocumentTask.Status.FAILED)
+        self.assertEqual(task.retry_count, 0)
         self.assertTrue(task.error_message)
         self.assertIsNotNone(task.finished_at)
         self.assertTrue(task.logs.filter(level=TaskLog.Level.ERROR).exists())
+        retry_mock.assert_not_called()
+
+    def test_force_fail_once_retries_once_then_succeeds(self):
+        task = self.create_task(
+            "retry.txt",
+            b"temporary failure then success",
+            "txt",
+            "text/plain",
+        )
+        task.force_fail_once = True
+        task.save(update_fields=["force_fail_once"])
+
+        with patch.object(
+            process_document_task,
+            "retry",
+            side_effect=Retry(),
+        ) as retry_mock:
+            with self.assertRaises(Retry):
+                process_document_task(task.pk)
+
+        task.refresh_from_db()
+        self.assertEqual(task.status, DocumentTask.Status.RETRYING)
+        self.assertEqual(task.retry_count, 1)
+        self.assertIsNone(task.finished_at)
+        self.assertTrue(task.logs.filter(level=TaskLog.Level.WARNING).exists())
+        retry_mock.assert_called_once()
+        self.assertEqual(retry_mock.call_args.kwargs["countdown"], 3)
+
+        process_document_task(task.pk)
+
+        task.refresh_from_db()
+        self.assertEqual(task.status, DocumentTask.Status.SUCCESS)
+        self.assertEqual(task.retry_count, 1)
+        self.assertTrue(task.force_fail_once)
+        self.assertEqual(task.progress, 100)
+        self.assertEqual(TaskResult.objects.filter(task=task).count(), 1)
+        self.assertTrue(
+            task.logs.filter(message="Worker重新开始处理任务").exists()
+        )
+
+    def test_second_temporary_failure_uses_six_second_countdown(self):
+        task = self.create_task(
+            "retry-again.txt",
+            b"temporary failure",
+            "txt",
+            "text/plain",
+        )
+        task.retry_count = 1
+        task.status = DocumentTask.Status.RETRYING
+        task.save(update_fields=["retry_count", "status"])
+
+        with patch("tasks.tasks.parse_document") as parse_mock:
+            parse_mock.side_effect = TemporaryProcessingError("service unavailable")
+            with patch.object(
+                process_document_task,
+                "retry",
+                side_effect=Retry(),
+            ) as retry_mock:
+                with self.assertRaises(Retry):
+                    process_document_task(task.pk)
+
+        task.refresh_from_db()
+        self.assertEqual(task.status, DocumentTask.Status.RETRYING)
+        self.assertEqual(task.retry_count, 2)
+        self.assertEqual(retry_mock.call_args.kwargs["countdown"], 6)
+
+    def test_temporary_failure_beyond_limit_becomes_failed(self):
+        task = self.create_task(
+            "retry-limit.txt",
+            b"temporary failure",
+            "txt",
+            "text/plain",
+        )
+        task.retry_count = task.max_retries
+        task.status = DocumentTask.Status.RETRYING
+        task.save(update_fields=["retry_count", "status"])
+
+        with patch("tasks.tasks.parse_document") as parse_mock:
+            parse_mock.side_effect = TemporaryProcessingError("still unavailable")
+            with patch.object(process_document_task, "retry") as retry_mock:
+                with self.assertRaises(TemporaryProcessingError):
+                    process_document_task(task.pk)
+
+        task.refresh_from_db()
+        self.assertEqual(task.status, DocumentTask.Status.FAILED)
+        self.assertEqual(task.retry_count, task.max_retries)
+        self.assertIsNotNone(task.finished_at)
+        self.assertIn("超过最大重试次数", task.error_message)
+        self.assertTrue(task.logs.filter(level=TaskLog.Level.ERROR).exists())
+        retry_mock.assert_not_called()
 
     def test_task_detail_returns_safe_status_data(self):
         task = self.create_task(
@@ -351,6 +449,8 @@ class DocumentProcessingTests(APITestCase):
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         self.assertEqual(response.data["task_id"], task.task_id)
         self.assertTrue(response.data["has_result"])
+        self.assertEqual(response.data["retry_count"], 0)
+        self.assertEqual(response.data["max_retries"], 2)
         self.assertNotIn("full_text", response.data)
         self.assertNotIn("file", response.data)
         self.assertNotIn("path", response.data)

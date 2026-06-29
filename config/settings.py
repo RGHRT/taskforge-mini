@@ -136,6 +136,9 @@ CELERY_TIMEZONE = TIME_ZONE
 TASK_DEMO_STEP_DELAY_SECONDS = float(
     os.getenv("TASK_DEMO_STEP_DELAY_SECONDS", "0.2")
 )
+TASK_RETRY_BASE_DELAY_SECONDS = int(
+    os.getenv("TASK_RETRY_BASE_DELAY_SECONDS", "3")
+)
 
 # Default primary key field type
 # https://docs.djangoproject.com/en/5.2/ref/settings/#default-auto-field

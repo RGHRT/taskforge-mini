@@ -42,6 +42,7 @@ class DocumentTaskDetailSerializer(serializers.ModelSerializer):
             "progress",
             "current_step",
             "retry_count",
+            "max_retries",
             "cache_hit",
             "error_message",
             "created_at",
