@@ -546,6 +546,44 @@ class DocumentProcessingTests(APITestCase):
             task.logs.filter(message="Worker重新开始处理任务").exists()
         )
 
+    def test_retry_publish_failure_marks_task_failed_safely(self):
+        task = self.create_task(
+            "retry-publish-failure.txt",
+            b"temporary failure with broker outage",
+            "txt",
+            "text/plain",
+        )
+        task.force_fail_once = True
+        task.save(update_fields=["force_fail_once"])
+        internal_message = (
+            "redis://secret@redis:6379/0 unavailable at "
+            "D:\\private\\broker.conf"
+        )
+        publish_error = ConnectionError(internal_message)
+
+        with patch.object(
+            process_document_task,
+            "retry",
+            side_effect=publish_error,
+        ):
+            with self.assertRaises(ConnectionError) as raised:
+                process_document_task(task.pk)
+
+        task.refresh_from_db()
+        public_message = "临时错误发生后，重试任务发布失败"
+        error_logs = task.logs.filter(level=TaskLog.Level.ERROR)
+        self.assertIs(raised.exception, publish_error)
+        self.assertEqual(task.status, DocumentTask.Status.FAILED)
+        self.assertEqual(task.retry_count, 1)
+        self.assertIsNotNone(task.finished_at)
+        self.assertEqual(task.current_step, public_message)
+        self.assertEqual(task.error_message, public_message)
+        self.assertTrue(error_logs.exists())
+        self.assertTrue(error_logs.filter(message=public_message).exists())
+        self.assertNotIn(internal_message, task.error_message)
+        self.assertFalse(error_logs.filter(message__contains="redis://").exists())
+        self.assertFalse(error_logs.filter(message__contains="private").exists())
+
     def test_second_temporary_failure_uses_six_second_countdown(self):
         task = self.create_task(
             "retry-again.txt",

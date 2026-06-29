@@ -1,6 +1,7 @@
 import time
 
 from celery import shared_task
+from celery.exceptions import Retry
 from django.conf import settings
 from django.utils import timezone
 
@@ -27,9 +28,13 @@ def _update_progress(task: DocumentTask, progress: int, current_step: str) -> No
     _pause_for_demo()
 
 
-def _mark_failed(task: DocumentTask, message: str) -> None:
+def _mark_failed(
+    task: DocumentTask,
+    message: str,
+    current_step: str = "处理失败",
+) -> None:
     task.status = DocumentTask.Status.FAILED
-    task.current_step = "处理失败"
+    task.current_step = current_step
     task.error_message = message
     task.finished_at = timezone.now()
     task.save(
@@ -150,11 +155,22 @@ def process_document_task(self, document_task_pk: int) -> dict[str, str]:
             level=TaskLog.Level.WARNING,
             message=task.current_step,
         )
-        raise self.retry(
-            exc=exc,
-            countdown=countdown,
-            max_retries=task.max_retries,
-        )
+        try:
+            raise self.retry(
+                exc=exc,
+                countdown=countdown,
+                max_retries=task.max_retries,
+            )
+        except Retry:
+            raise
+        except Exception:
+            public_message = "临时错误发生后，重试任务发布失败"
+            _mark_failed(
+                task,
+                public_message,
+                current_step=public_message,
+            )
+            raise
     except PermanentProcessingError as exc:
         _mark_failed(task, f"永久处理错误：{exc}")
         raise
